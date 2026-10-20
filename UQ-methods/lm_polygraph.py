@@ -21,6 +21,8 @@ import shutil
 import subprocess
 import string
 import textwrap
+import tokenize
+from io import StringIO
 
 
 REVISION = '1b24f22d0cd426d3f89e7c98dc4b95115b6f3586'
@@ -100,9 +102,18 @@ def evaluate_stats(estimator, stats):
     return numeric(result[0])
 
 
+def render_prompt(tokenizer, messages, family):
+    if not getattr(tokenizer, 'chat_template', None):
+        return '\n\n'.join(m['content'] for m in messages)
+    options = {'enable_thinking': False} if family == 'qwen' else {}
+    return tokenizer.apply_chat_template(messages, tokenize=False,
+                                         add_generation_prompt=True, **options)
+
+
 def load_model(args):
     from lm_polygraph.utils.generation_parameters import GenerationParameters
-    params = GenerationParameters(max_new_tokens=args.max_new_tokens)
+    params = GenerationParameters(max_new_tokens=args.max_new_tokens,
+                                  stop_strings=['####'] if args.setting == 'reasoning_augmented' else None)
     if args.family == 'deepseek':
         from lm_polygraph.utils.model import BlackboxModel
         from openai import OpenAI
@@ -125,11 +136,10 @@ def load_model(args):
             rendered = []
             for text in texts:
                 if isinstance(text, list):
-                    options = {'enable_thinking':False} if args.family == 'qwen' else {}
-                    text = self.tokenizer.apply_chat_template(text, tokenize=False,
-                                add_generation_prompt=True, **options)
+                    text = render_prompt(self.tokenizer, text, args.family)
                 rendered.append(text)
-            return self.tokenizer(rendered, padding=True, return_tensors='pt', add_special_tokens=False)
+            return self.tokenizer(rendered, padding=True, return_tensors='pt',
+                                  add_special_tokens=not bool(getattr(self.tokenizer, 'chat_template', None)))
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = 'left'
@@ -226,14 +236,13 @@ def main(argv=None, fixed=None):
                     if args.family == 'deepseek':
                         prompt = '\n\n'.join(m['content'] for m in messages)
                     else:
-                        kwargs = {'enable_thinking':False} if args.family == 'qwen' else {}
-                        prompt = model.tokenizer.apply_chat_template(messages,tokenize=False,add_generation_prompt=True,**kwargs)
+                        prompt = render_prompt(model.tokenizer, messages, args.family)
                     result = estimate_uncertainty(model,estimator,input_text=prompt)
                     score = numeric(result.uncertainty)
                     answer = result.generation_text
-                    start, end, found = answer_span(answer,args.setting)
+                    start, end, found = answer_span(answer,args.setting,args.dataset)
                     evaluation = (evaluator(example,clean_answer(answer[start:end],args.dataset))
-                                  if found else {'correct':None,'status':'missing_final_answer'})
+                                  if found else {'correct':0,'status':'missing_final_answer_marker'})
                     correct = evaluation['correct']
                 if qid in seen:raise ValueError(f'Duplicate question ID: {qid}')
                 seen.add(qid)
@@ -307,28 +316,107 @@ def normalize_example(row, dataset, index):
     return {'id': str(qid), 'question': question, 'gt': gt}
 
 def build_messages(example, dataset, setting):
-    task = {'gsm8k': 'Solve the math word problem. The final answer must be a number.', 'triviaqa': 'Answer the trivia question. The final answer must be a short noun phrase.', 'humaneval': 'Solve the Python programming task. Preserve the required function name and signature. Return a complete Python function, without tests.'}[dataset]
-    if setting == 'reasoning_augmented':
-        instruction = task + '\nExplain your reasoning in numbered steps, then write exactly "Final Answer:" followed by the final answer. For Python, put the final code after that marker.'
+    task = {'gsm8k': 'Solve the math word problem. The final answer must be a number.', 'triviaqa': 'Answer the trivia question. The final answer must be a short noun phrase.', 'humaneval': 'Complete the given Python function. Omit the signature, docstring, tests and Markdown fences.'}[dataset]
+    question = example['question']
+    if setting == 'answer_only':
+        if dataset == 'humaneval':
+            instruction = task + '\nReturn only the missing function body, without reasoning or explanations.'
+            question = example['gt'].get('prompt', question)
+        else:
+            instruction = task + '\nReturn only the final answer. No reasoning or explanations.'
+            # The prepared 3-shot input ends with the target Question/Response pair.
+            question = re.split(r'(?m)^Question:[ \t]*', question)[-1]
+            question = re.sub(r'(?m)^Response:\s*\Z', '', question)
+        question = 'Question: ' + question.rstrip() + '\nResponse:'
     else:
-        instruction = task + '\nReturn only the final answer. No reasoning or explanations. For Python return code only, without Markdown fences.'
-    return [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': example['question']}]
+        instruction = task
+    return [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': question}]
 
-def answer_span(text, setting):
+def answer_span(text, setting, dataset=None):
     if setting == 'answer_only':
         return (0, len(text), True)
-    matches = list(re.finditer('(?im)^\\s*Final\\s+Answer\\s*:\\s*', text))
+    # Preserve code indentation after the marker for HumanEval.
+    pattern = r'(?im)^\s*Final\s+Answer\s*:'
+    if dataset != 'humaneval':
+        pattern += r'\s*'
+    matches = list(re.finditer(pattern, text))
     if matches:
         return (matches[-1].end(), len(text), True)
     return (len(text), len(text), False)
 
+def extract_boxed_content(text: str, *, python_code=False) -> str:
+    s = str(text)
+    marker = r"\boxed"
+    idx = s.find(marker)
+    if idx < 0:
+        return s
+
+    brace_start = s.find("{", idx + len(marker))
+    if brace_start < 0:
+        return s
+
+    if python_code:
+        # Include the outer brace so the tokenizer accepts indented bodies.
+        # Only operator tokens can close the box, never strings or comments.
+        boxed = s[brace_start:]
+        lines = boxed.splitlines(keepends=True)
+        depth = 0
+        try:
+            for token in tokenize.generate_tokens(StringIO(boxed).readline):
+                if token.type != tokenize.OP:
+                    continue
+                if token.string == "{":
+                    depth += 1
+                elif token.string == "}":
+                    depth -= 1
+                    if depth == 0:
+                        line, column = token.start
+                        end = sum(len(row) for row in lines[:line - 1]) + column
+                        return boxed[1:end]
+        except (tokenize.TokenError, IndentationError):
+            pass
+        # Preserve the available body for incomplete model outputs.
+        return boxed[1:]
+
+    depth = 0
+    for pos in range(brace_start, len(s)):
+        ch = s[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return s[brace_start + 1:pos]
+    return s[brace_start + 1:]
+
+
 def clean_answer(text, dataset):
-    text = text.strip()
+    # Generation can include the terminal stop string in the decoded answer.
+    text = re.sub(r'\s*####\s*\Z', '', text)
+    if dataset == 'triviaqa':
+        return extract_boxed_content(text).strip()
     if dataset == 'humaneval':
-        match = re.search('```(?:python)?\\s*\\n(.*?)```', text, re.S | re.I)
+        text = extract_boxed_content(text, python_code=True)
+        match = re.search(r'```(?:python)?\s*\n(.*?)```', text, re.S | re.I)
         if match:
-            return match.group(1).rstrip()
-    return text
+            text = match.group(1)
+        # An inline answer may lose the first line's indentation. Keep valid
+        # code intact, including a block with only one nested statement.
+        first, newline, rest = text.partition('\n')
+        if newline and first.strip() and len(first) - len(first.lstrip()) <= 1:
+            try:
+                ast.parse(textwrap.dedent(text).strip())
+            except IndentationError:
+                lines = [line for line in rest.splitlines() if line.strip()]
+                if lines:
+                    least_indented = min(lines, key=lambda line: len(line) - len(line.lstrip()))
+                    margin = least_indented[:len(least_indented) - len(least_indented.lstrip())]
+                    text = margin + first.lstrip() + newline + rest
+            except SyntaxError:
+                pass
+        # Dedent before strip: strip alone removes only the first line's indentation.
+        return textwrap.dedent(text).strip()
+    return text.strip()
 
 def normalize_trivia(text):
     text = str(text).lower().translate(str.maketrans('', '', string.punctuation))

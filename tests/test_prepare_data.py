@@ -16,7 +16,9 @@ from data_generation.schema import build_messages, normalize_example, read_examp
 
 class PrepareDataTests(unittest.TestCase):
     def test_prepares_upstream_three_shot_inputs_without_changing_them(self):
-        original_input = 'Upstream 3-shot prompt.\nExamples and instructions stay unchanged.\x85\n'
+        original_input = ('Explain your reasoning.\n'
+                          + 'Question: Example\nResponse: Step 1: Example\nFinal Answer: 1 ####\n' * 3
+                          + 'Question: Target question?\nResponse: \n')
         reference = {'task_id': 'HumanEval/3', 'prompt': 'def increment(x):\n    """Add one."""\n',
                      'entry_point': 'increment', 'test': 'def check(candidate):\n    assert candidate(2) == 3\n'}
 
@@ -50,12 +52,61 @@ class PrepareDataTests(unittest.TestCase):
                         for builder in (build_messages, lm['build_messages']):
                             messages = builder(row, dataset, setting)
                             self.assertEqual([message['role'] for message in messages], ['system', 'user'])
-                            self.assertEqual(messages[-1]['content'], original_input)
+                            if setting == 'reasoning_augmented':
+                                self.assertEqual(messages[-1]['content'], original_input)
+                            else:
+                                target = reference['prompt'].rstrip() if dataset == 'humaneval' else 'Target question?'
+                                self.assertEqual(messages[-1]['content'], f'Question: {target}\nResponse:')
+                                self.assertNotIn('Step 1:', messages[0]['content'])
                 if dataset == 'triviaqa':
                     self.assertEqual(set(rows[0]['gt']['aliases']), {'New York City', 'NYC'})
                 if dataset == 'humaneval':
                     self.assertEqual(rows[0]['gt']['prompt'], reference['prompt'])
                     self.assertEqual(rows[0]['gt']['test'], reference['test'])
+
+    def test_answer_extraction_and_plain_humaneval_input(self):
+        from data_generation import schema
+        from data_generation.evaluation import assemble_code
+        lm = runpy.run_path(str(ROOT / 'UQ-methods/lm_polygraph.py'))
+        prompt = 'def increment(x):\n    """Add one."""\n'
+        row = {'prompt': prompt, 'test': 'pass', 'entry_point': 'increment'}
+        for backend in (vars(schema), lm):
+            example = backend['normalize_example'](row, 'humaneval', 0)
+            messages = backend['build_messages'](example, 'humaneval', 'answer_only')
+            self.assertIn(prompt.rstrip(), messages[-1]['content'])
+            clean = backend['clean_answer']
+            self.assertEqual(clean(r'\boxed{New York City} ####', 'triviaqa'), 'New York City')
+            self.assertEqual(clean('NYC ####', 'triviaqa'), 'NYC')
+            self.assertEqual(clean('18 ####', 'gsm8k'), '18')
+            body = '    if x < 0:\n        return 0\n    return x + 1'
+            for response in ('Final Answer: ' + body.lstrip() + ' ####',
+                             'Final Answer: \\boxed{\n' + body + '\n} ####'):
+                start, end, found = backend['answer_span'](response, 'reasoning_augmented', 'humaneval')
+                self.assertTrue(found)
+                answer = clean(response[start:end], 'humaneval')
+                namespace = {}
+                exec(assemble_code(prompt, answer, 'increment'), namespace)
+                self.assertEqual(namespace['increment'](-2), 0)
+                self.assertEqual(namespace['increment'](2), 3)
+
+    def test_boxed_python_ignores_braces_in_strings_and_comments(self):
+        from data_generation import schema
+        from data_generation.evaluation import assemble_code
+        lm = runpy.run_path(str(ROOT / 'UQ-methods/lm_polygraph.py'))
+        for backend in (vars(schema), lm):
+            for body, expected in [
+                ('return "}"', '}'),
+                ('# } in a comment\n    return {"key": "{"}', {'key': '{'}),
+                ('return """first }\n    second"""', 'first }\n    second'),
+                ('return f"{{{x}}}"', '{2}'),
+            ]:
+                response = 'Final Answer: \\boxed{\n    ' + body + '\n} ####'
+                start, end, found = backend['answer_span'](response, 'reasoning_augmented', 'humaneval')
+                self.assertTrue(found)
+                answer = backend['clean_answer'](response[start:end], 'humaneval')
+                namespace = {}
+                exec(assemble_code('def solve(x):', answer, 'solve'), namespace)
+                self.assertEqual(namespace['solve'](2), expected)
 
     def test_humaneval_uses_reference_function_for_tests(self):
         from data_generation.evaluation import Evaluator

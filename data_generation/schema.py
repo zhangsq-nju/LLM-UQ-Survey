@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 
 from __future__ import annotations
+import ast
 import gzip
 import json
 import math
 import re
+import textwrap
+import tokenize
+from io import StringIO
 from pathlib import Path
 
 
@@ -62,31 +66,109 @@ def normalize_example(row, dataset, index):
 def build_messages(example, dataset, setting):
     task = {'gsm8k': 'Solve the math word problem. The final answer must be a number.',
             'triviaqa': 'Answer the trivia question. The final answer must be a short noun phrase.',
-            'humaneval': 'Solve the Python programming task. Preserve the required function name and signature. Return a complete Python function, without tests.'}[dataset]
-    if setting == 'reasoning_augmented':
-        instruction = task + '\nExplain your reasoning with each step starting exactly as "Step 1:", "Step 2:", and so on, then write exactly "Final Answer:" followed by the final answer. For Python, put the final code after that marker.'
+            'humaneval': 'Complete the given Python function. Omit the signature, docstring, tests and Markdown fences.'}[dataset]
+    question = example['question']
+    if setting == 'answer_only':
+        if dataset == 'humaneval':
+            instruction = task + '\nReturn only the missing function body, without reasoning or explanations.'
+            question = example['gt'].get('prompt', question)
+        else:
+            instruction = task + '\nReturn only the final answer. No reasoning or explanations.'
+            # The prepared 3-shot input ends with the target Question/Response pair.
+            question = re.split(r'(?m)^Question:[ \t]*', question)[-1]
+            question = re.sub(r'(?m)^Response:\s*\Z', '', question)
+        question = 'Question: ' + question.rstrip() + '\nResponse:'
     else:
-        instruction = task + '\nReturn only the final answer. No reasoning or explanations. For Python return code only, without Markdown fences.'
-    
-    return [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': example['question']}]
+        instruction = task
+    return [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': question}]
 
 
-def answer_span(text, setting):
+def answer_span(text, setting, dataset=None):
     if setting == 'answer_only':
         return 0, len(text), True
-    matches = list(re.finditer(r'(?im)^\s*Final\s+Answer\s*:\s*', text))
+    # Preserve code indentation after the marker for HumanEval.
+    pattern = r'(?im)^\s*Final\s+Answer\s*:'
+    if dataset != 'humaneval':
+        pattern += r'\s*'
+    matches = list(re.finditer(pattern, text))
     if matches:
         return matches[-1].end(), len(text), True
     return len(text), len(text), False
 
 
+def extract_boxed_content(text: str, *, python_code=False) -> str:
+    s = str(text)
+    marker = r"\boxed"
+    idx = s.find(marker)
+    if idx < 0:
+        return s
+
+    brace_start = s.find("{", idx + len(marker))
+    if brace_start < 0:
+        return s
+
+    if python_code:
+        # Include the outer brace so the tokenizer accepts indented bodies.
+        # Only operator tokens can close the box, never strings or comments.
+        boxed = s[brace_start:]
+        lines = boxed.splitlines(keepends=True)
+        depth = 0
+        try:
+            for token in tokenize.generate_tokens(StringIO(boxed).readline):
+                if token.type != tokenize.OP:
+                    continue
+                if token.string == "{":
+                    depth += 1
+                elif token.string == "}":
+                    depth -= 1
+                    if depth == 0:
+                        line, column = token.start
+                        end = sum(len(row) for row in lines[:line - 1]) + column
+                        return boxed[1:end]
+        except (tokenize.TokenError, IndentationError):
+            pass
+        # Preserve the available body for incomplete model outputs.
+        return boxed[1:]
+
+    depth = 0
+    for pos in range(brace_start, len(s)):
+        ch = s[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return s[brace_start + 1:pos]
+    return s[brace_start + 1:]
+
+
 def clean_answer(text, dataset):
-    text = text.strip()
+    # Generation can include the terminal stop string in the decoded answer.
+    text = re.sub(r'\s*####\s*\Z', '', text)
+    if dataset == 'triviaqa':
+        return extract_boxed_content(text).strip()
     if dataset == 'humaneval':
+        text = extract_boxed_content(text, python_code=True)
         match = re.search(r'```(?:python)?\s*\n(.*?)```', text, re.S | re.I)
         if match:
-            return match.group(1).rstrip()
-    return text
+            text = match.group(1)
+        # An inline answer may lose the first line's indentation. Keep valid
+        # code intact, including a block with only one nested statement.
+        first, newline, rest = text.partition('\n')
+        if newline and first.strip() and len(first) - len(first.lstrip()) <= 1:
+            try:
+                ast.parse(textwrap.dedent(text).strip())
+            except IndentationError:
+                lines = [line for line in rest.splitlines() if line.strip()]
+                if lines:
+                    least_indented = min(lines, key=lambda line: len(line) - len(line.lstrip()))
+                    margin = least_indented[:len(least_indented) - len(least_indented.lstrip())]
+                    text = margin + first.lstrip() + newline + rest
+            except SyntaxError:
+                pass
+        # Dedent before strip: strip alone removes only the first line's indentation.
+        return textwrap.dedent(text).strip()
+    return text.strip()
 
 
 def prob_info(steps):
@@ -99,7 +181,7 @@ def prob_info(steps):
 
 def reasoning_response(generation, dataset, setting='reasoning_augmented'):
     text = generation['raw_text']
-    start, end, found = answer_span(text, setting)
+    start, end, found = answer_span(text, setting, dataset)
     
     answer_steps = [s for s in generation['steps'] if s['char_end'] > start]
     reason_steps = [s for s in generation['steps'] if s['char_end'] <= start]
@@ -118,7 +200,7 @@ def reasoning_response(generation, dataset, setting='reasoning_augmented'):
 
 def finalize_generation(generation, example, dataset, setting, evaluator):
     text = generation['raw_text']
-    start, end, found = answer_span(text, setting)
+    start, end, found = answer_span(text, setting, dataset)
     answer = clean_answer(text[start:end], dataset) if found else ''
     generation.update(text=answer, final_answer_marker_found=found)
     verdict = evaluator(example, answer) if found else {'correct': 0, 'status': 'missing_final_answer_marker'}
