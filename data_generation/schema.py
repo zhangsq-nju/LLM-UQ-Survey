@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 from __future__ import annotations
+import ast
 import gzip
 import json
 import math
@@ -68,7 +69,7 @@ def build_messages(example, dataset, setting):
     if setting == 'answer_only':
         if dataset == 'humaneval':
             instruction = task + '\nReturn only the missing function body, without reasoning or explanations.'
-            question = example['gt']['prompt']
+            question = example['gt'].get('prompt', question)
         else:
             instruction = task + '\nReturn only the final answer. No reasoning or explanations.'
             # The prepared 3-shot input ends with the target Question/Response pair.
@@ -119,6 +120,8 @@ def extract_boxed_content(text: str) -> str:
 
 
 def clean_answer(text, dataset):
+    # Generation can include the terminal stop string in the decoded answer.
+    text = re.sub(r'\s*####\s*\Z', '', text)
     if dataset == 'triviaqa':
         return extract_boxed_content(text).strip()
     if dataset == 'humaneval':
@@ -126,6 +129,20 @@ def clean_answer(text, dataset):
         match = re.search(r'```(?:python)?\s*\n(.*?)```', text, re.S | re.I)
         if match:
             text = match.group(1)
+        # An inline answer may lose the first line's indentation. Keep valid
+        # code intact, including a block with only one nested statement.
+        first, newline, rest = text.partition('\n')
+        if newline and first.strip() and len(first) - len(first.lstrip()) <= 1:
+            try:
+                ast.parse(textwrap.dedent(text).strip())
+            except IndentationError:
+                lines = [line for line in rest.splitlines() if line.strip()]
+                if lines:
+                    least_indented = min(lines, key=lambda line: len(line) - len(line.lstrip()))
+                    margin = least_indented[:len(least_indented) - len(least_indented.lstrip())]
+                    text = margin + first.lstrip() + newline + rest
+            except SyntaxError:
+                pass
         # Dedent before strip: strip alone removes only the first line's indentation.
         return textwrap.dedent(text).strip()
     return text.strip()
