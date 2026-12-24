@@ -63,13 +63,21 @@ def normalize_example(row, dataset, index):
 def build_messages(example, dataset, setting):
     task = {'gsm8k': 'Solve the math word problem. The final answer must be a number.',
             'triviaqa': 'Answer the trivia question. The final answer must be a short noun phrase.',
-            'humaneval': 'Complete the given Python function. Return only the missing function body, without repeating the function signature or docstring, and without tests.'}[dataset]
-    if setting == 'reasoning_augmented':
-        instruction = task + '\nExplain your reasoning with each step starting exactly as "Step 1:", "Step 2:", and so on, then write exactly "Final Answer:" followed by the final answer. For Python, put the final code after that marker.'
+            'humaneval': 'Complete the given Python function. Omit the signature, docstring, tests and Markdown fences.'}[dataset]
+    question = example['question']
+    if setting == 'answer_only':
+        if dataset == 'humaneval':
+            instruction = task + '\nReturn only the missing function body, without reasoning or explanations.'
+            question = example['gt']['prompt']
+        else:
+            instruction = task + '\nReturn only the final answer. No reasoning or explanations.'
+            # The prepared 3-shot input ends with the target Question/Response pair.
+            question = re.split(r'(?m)^Question:[ \t]*', question)[-1]
+            question = re.sub(r'(?m)^Response:\s*\Z', '', question)
+        question = 'Question: ' + question.rstrip() + '\nResponse:'
     else:
-        instruction = task + '\nReturn only the final answer. No reasoning or explanations. For Python return code only, without Markdown fences.'
-    
-    return [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': example['question']}]
+        instruction = task
+    return [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': question}]
 
 
 def answer_span(text, setting, dataset=None):
@@ -111,6 +119,8 @@ def extract_boxed_content(text: str) -> str:
 
 
 def clean_answer(text, dataset):
+    if dataset == 'triviaqa':
+        return extract_boxed_content(text).strip()
     if dataset == 'humaneval':
         text = extract_boxed_content(text)
         match = re.search(r'```(?:python)?\s*\n(.*?)```', text, re.S | re.I)

@@ -56,7 +56,7 @@ class HFBackend:
             if self.args.family=='qwen':
                 kwargs['enable_thinking']=False
             return self.tokenizer.apply_chat_template(messages,**kwargs)
-        return '\n\n'.join(m['role'].capitalize()+': '+m['content'] for m in messages)+'\n\nAssistant:'
+        return '\n\n'.join(m['content'] for m in messages)
 
     def generate(self,messages,do_sample,seed,distribution_path=None):
         torch=self.torch
@@ -73,7 +73,8 @@ class HFBackend:
         kwargs=dict(max_new_tokens=self.args.max_new_tokens,do_sample=do_sample,
                     return_dict_in_generate=True,output_scores=True,output_logits=True,
                     pad_token_id=self.tokenizer.pad_token_id,eos_token_id=self.tokenizer.eos_token_id)
-        
+        if self.args.setting == 'reasoning_augmented':
+            kwargs.update(stop_strings=['####'],tokenizer=self.tokenizer)
         kwargs.update(temperature=self.args.temperature if do_sample else 1.0,
                       top_p=self.args.top_p if do_sample else 1.0,
                       top_k=self.args.top_k if do_sample else 0,
